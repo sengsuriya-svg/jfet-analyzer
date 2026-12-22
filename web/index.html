@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Lab 06 · FET Bias &amp; Q-Point Analyzer</title>
+  <style>
+    :root { --bg:#f3f7fa; --card:#fff; --ink:#17344b; --navy:#103658; --teal:#07766e; --line:#cedde7; --warn:#a65a2c; }
+    * { box-sizing: border-box; }
+    body { margin:0; font:15px/1.6 "Noto Sans Thai",Tahoma,sans-serif; background:var(--bg); color:var(--ink); }
+    header { background:var(--navy); color:#fff; padding:20px 28px; border-bottom:4px solid #27ac9c; }
+    header h1 { margin:0; font-size:1.5rem; }
+    .wrap { max-width:1200px; margin:20px auto; padding:0 18px; display:grid; grid-template-columns:340px 1fr; gap:18px; }
+    .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; }
+    .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+    label { display:block; font-size:.82rem; font-weight:700; color:var(--navy); margin-bottom:3px; }
+    select, input, button { width:100%; padding:8px 10px; border:1px solid var(--line); border-radius:6px; font:inherit; }
+    button { background:var(--teal); color:#fff; border:0; font-weight:700; cursor:pointer; margin-top:10px; }
+    .status { padding:10px 12px; border-radius:8px; font-weight:700; margin-bottom:12px; background:#eaf6f2; color:var(--teal); }
+    .status.warn { background:#fff4ea; color:var(--warn); }
+    .metrics { display:grid; grid-template-columns:repeat(3,1fr); gap:10px; margin-bottom:14px; }
+    .m { background:#f6fafc; border:1px solid var(--line); border-radius:8px; padding:10px; }
+    .m small { color:#486275; display:block; }
+    .m b { font-size:1.15rem; color:var(--navy); }
+    .charts { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+    canvas { width:100%; height:290px; border:1px solid var(--line); border-radius:8px; background:#fff; }
+    @media (max-width:900px) { .wrap, .charts { grid-template-columns:1fr; } }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>ENG29 2121 · Lab 06 FET Bias &amp; Q-Point Analyzer</h1>
+  </header>
+  <div class="wrap">
+    <section class="card">
+      <label for="preset">Preset (EE01–EE09)</label>
+      <select id="preset"></select>
+      <div class="grid2" style="margin-top:10px">
+        <div><label>Device</label><select id="device"><option value="jfet">JFET</option><option value="d_mosfet">d-MOSFET</option><option value="e_mosfet">e-MOSFET</option></select></div>
+        <div><label>Bias</label><select id="bias"><option value="fixed">Fixed</option><option value="self">Self</option><option value="divider">Divider</option><option value="feedback">Feedback</option></select></div>
+      </div>
+      <div class="grid2" id="inputs" style="margin-top:10px"></div>
+      <button id="solveBtn">คำนวณจุด Q และอัปเดตกราฟ</button>
+    </section>
+
+    <section class="card">
+      <div id="statusBox" class="status">Ready</div>
+      <div class="metrics" id="metrics"></div>
+      <div class="charts">
+        <div><label>A · Transfer Curve × Bias Line + Q</label><canvas id="chartA" width="520" height="290"></canvas></div>
+        <div><label>B · DC Drain Load Line + Q</label><canvas id="chartB" width="520" height="290"></canvas></div>
+      </div>
+      <svg id="schematic" viewBox="0 0 600 120" style="width:100%;margin-top:14px;border:1px solid var(--line);border-radius:8px;background:#f9fbfd"></svg>
+    </section>
+  </div>
+
+<script>
+const FIELDS = ["vdd","rd","rs","r1","r2","vg","idss","vp","vt","k"];
+let presets = {};
+
+function renderInputs(params) {
+  const box = document.getElementById("inputs");
+  box.innerHTML = "";
+  for (const key of FIELDS) {
+    if (!(key in params)) continue;
+    const div = document.createElement("div");
+    div.innerHTML = `<label for="p_${key}">${key.toUpperCase()}</label><input id="p_${key}" type="number" step="any" value="${params[key]}" />`;
+    box.appendChild(div);
+  }
+}
+
+function collectParams() {
+  const out = {};
+  for (const key of FIELDS) {
+    const el = document.getElementById(`p_${key}`);
+    if (el) out[key] = parseFloat(el.value);
+  }
+  return out;
+}
+
+function drawChart(canvasId, seriesA, seriesB, qPt, xLabel, yLabel, colorA, colorB) {
+  const c = document.getElementById(canvasId);
+  const ctx = c.getContext("2d");
+  ctx.clearRect(0, 0, c.width, c.height);
+  const pad = 42;
+  const pts = [...seriesA, ...seriesB];
+  const xs = pts.map(p => p.x).concat(qPt ? [qPt.x] : [0]);
+  const ys = pts.map(p => p.y).concat(qPt ? [qPt.y] : [0]);
+  const minX = Math.min(...xs), maxX = Math.max(...xs) || 1;
+  const minY = 0, maxY = Math.max(...ys, 1) * 1.1;
+
+  const mapX = x => pad + ((x - minX) / (maxX - minX || 1)) * (c.width - pad * 1.5);
+  const mapY = y => c.height - pad - ((y - minY) / (maxY - minY || 1)) * (c.height - pad * 1.5);
+
+  ctx.strokeStyle = "#91a8b5"; ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(pad, 14); ctx.lineTo(pad, c.height - pad); ctx.lineTo(c.width - 14, c.height - pad);
+  ctx.stroke();
+
+  const drawLine = (arr, color) => {
+    if (!arr.length) return;
+    ctx.strokeStyle = color; ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    arr.forEach((p, i) => i ? ctx.lineTo(mapX(p.x), mapY(p.y)) : ctx.moveTo(mapX(p.x), mapY(p.y)));
+    ctx.stroke();
+  };
+  drawLine(seriesA, colorA);
+  drawLine(seriesB, colorB);
+
+  if (qPt && Number.isFinite(qPt.x) && Number.isFinite(qPt.y)) {
+    ctx.fillStyle = "#103658";
+    ctx.beginPath(); ctx.arc(mapX(qPt.x), mapY(qPt.y), 6, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.fillStyle = "#486275"; ctx.font = "12px sans-serif";
+  ctx.fillText(xLabel, c.width - 80, c.height - 10);
+  ctx.fillText(yLabel, 8, 22);
+}
+
+function drawSchematic(data) {
+  const svg = document.getElementById("schematic");
+  svg.innerHTML = `
+    <text x="18" y="34" font-size="14" font-weight="700" fill="#103658">${data.case_code} · ${data.device.toUpperCase()} (${data.bias})</text>
+    <text x="18" y="60" font-size="13" fill="#17344b">Nodes: VG = ${data.vg_V} V | VS = ${data.vs_V} V | VD = ${data.vd_V} V</text>
+    <text x="18" y="88" font-size="13" fill="#07766e">Equation: ${data.equation_summary} · VDS(min) = ${data.vds_min_V} V</text>
+  `;
+}
+
+async function solve() {
+  const code = document.getElementById("preset").value;
+  const payload = {
+    case_code: code,
+    device: document.getElementById("device").value,
+    bias: document.getElementById("bias").value,
+    params: collectParams(),
+  };
+  const res = await fetch("/api/solve", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify(payload) });
+  const data = await res.json();
+
+  const box = document.getElementById("statusBox");
+  box.textContent = `${data.status} — ${data.message}`;
+  box.className = data.status === "OK_SATURATION" ? "status" : "status warn";
+
+  document.getElementById("metrics").innerHTML = `
+    <div class="m"><small>IDQ</small><b>${data.idq_mA} mA</b></div>
+    <div class="m"><small>VGSQ</small><b>${data.vgsq_V} V</b></div>
+    <div class="m"><small>VDSQ</small><b>${data.vdsq_V} V</b></div>
+  `;
+
+  drawChart(
+    "chartA",
+    data.transfer_curve.map(p => ({x: p.vgs, y: p.id})),
+    data.bias_line.map(p => ({x: p.vgs, y: p.id})),
+    {x: data.vgsq_V, y: data.idq_mA},
+    "VGS (V)", "ID (mA)", "#07766e", "#bd7332"
+  );
+  drawChart(
+    "chartB",
+    data.load_line.map(p => ({x: p.vds, y: p.id})),
+    [],
+    {x: data.vdsq_V, y: data.idq_mA},
+    "VDS (V)", "ID (mA)", "#4a6c9f", "#4a6c9f"
+  );
+  drawSchematic(data);
+}
+
+(async () => {
+  const r = await fetch("/api/presets");
+  presets = await r.json();
+  const sel = document.getElementById("preset");
+  Object.keys(presets).forEach(k => {
+    const opt = document.createElement("option");
+    opt.value = k; opt.textContent = `${k} · ${presets[k].label}`;
+    sel.appendChild(opt);
+  });
+  const applyPreset = () => {
+    const p = presets[sel.value];
+    document.getElementById("device").value = p.device;
+    document.getElementById("bias").value = p.bias;
+    renderInputs(p.params);
+    solve();
+  };
+  sel.addEventListener("change", applyPreset);
+  document.getElementById("solveBtn").addEventListener("click", solve);
+  applyPreset();
+})();
+</script>
+</body>
+</html>
